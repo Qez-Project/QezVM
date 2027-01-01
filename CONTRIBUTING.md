@@ -52,7 +52,7 @@ Start with an **Issue**, or leave a comment on a Pull Request. You can also post
 
 # Правила участия (Contribution Guidelines)
 
-Спасибо, что хочешь помочь с проектом **QCC**! Вот как лучше всего внести вклад.
+Спасибо, что хочешь помочь с проектом **QezVM**! Вот как лучше всего внести вклад.
 
 ## Как предложить изменения
 
