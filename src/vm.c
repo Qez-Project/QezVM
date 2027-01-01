@@ -58,6 +58,57 @@ static void free_value(QezValue* value) { // Освобождает динами
     } // Завершает освобождение строкового значения.
 } // Завершает очистку значения.
 
+typedef int (*QezNativeCallback)(QezVM*, size_t, uint32_t, int); // Задаёт общий интерфейс встроенных функций.
+
+typedef struct { // Сопоставляет целевой идентификатор OP_CALL имени и реализации.
+    const char* name; // Сохраняет имя, используемое резолвером и диагностикой.
+    uint32_t target; // Хранит зарезервированный идентификатор в существующем поле адреса.
+    QezNativeCallback callback; // Указывает C-функцию, вызываемую VM.
+} QezNativeFunction; // Описывает один встроенный вызов.
+
+static int native_print_value(QezVM* vm, size_t argument_base, // Обрабатывает строковый аргумент обеих функций вывода.
+                              uint32_t argument_count, int newline, int verbose) { // Выбирает наличие перевода строки.
+    if (argument_count != 1 || argument_base >= vm->sp) { // Требует ровно один переданный аргумент.
+        if (verbose) printf("Error: native print expects one string argument\n"); // Объясняет ошибочную сигнатуру при отладке.
+        return -1; // Не меняет стек при неверном количестве аргументов.
+    } // Завершает проверку количества аргументов.
+    QezValue* value = &vm->stack[argument_base]; // Получает аргумент без копирования его владения.
+    if (value->type != QEZ_VALUE_STRING || !value->data.string_value) { // Принимает только корректную строку.
+        if (verbose) printf("Error: native print expects one string argument\n"); // Сообщает о неверном типе аргумента.
+        return -1; // Оставляет стек нетронутым при ошибочном типе.
+    } // Завершает проверку строки.
+    if (fputs(value->data.string_value, stdout) == EOF || // Выводит строку без преобразований формата.
+        (newline && putchar('\n') == EOF)) { // При необходимости добавляет завершающую новую строку.
+        if (verbose) printf("Error: native print could not write to stdout\n"); // Показывает ошибку потока при отладке.
+        return -1; // Сохраняет аргумент на стеке для штатной очистки VM.
+    } // Завершает проверку успешности вывода.
+    free_value(value); // Освобождает строковый аргумент, потреблённый void-функцией.
+    vm->sp = argument_base; // Удаляет аргументы и не оставляет ложный результат на стеке.
+    return 0; // Сообщает об успешном выполнении нативной функции.
+} // Завершает общий вывод строки.
+
+static int native_print(QezVM* vm, size_t argument_base, // Реализует встроенный вывод без перевода строки.
+                        uint32_t argument_count, int verbose) { // Принимает стековые аргументы и флаг диагностики.
+    return native_print_value(vm, argument_base, argument_count, 0, verbose); // Повторно использует проверку типа и очистку.
+} // Завершает реализацию __native_print.
+
+static int native_println(QezVM* vm, size_t argument_base, // Реализует встроенный вывод с переводом строки.
+                          uint32_t argument_count, int verbose) { // Принимает стековые аргументы и флаг диагностики.
+    return native_print_value(vm, argument_base, argument_count, 1, verbose); // Повторно использует проверку типа и очистку.
+} // Завершает реализацию __native_println.
+
+static const QezNativeFunction native_functions[] = { // Регистрирует доступные Qora нативные функции.
+    {"__native_print", QEZVM_NATIVE_PRINT_TARGET, native_print}, // Выводит строку без перевода строки.
+    {"__native_println", QEZVM_NATIVE_PRINTLN_TARGET, native_println} // Выводит строку и завершает строку.
+}; // Завершает таблицу нативных функций.
+
+static const QezNativeFunction* find_native_function(uint32_t target) { // Ищет callback по зарезервированному адресу вызова.
+    for (size_t i = 0; i < sizeof(native_functions) / sizeof(native_functions[0]); i++) { // Просматривает статический реестр.
+        if (native_functions[i].target == target) return &native_functions[i]; // Возвращает совпавшую запись.
+    } // Завершает поиск по таблице.
+    return NULL; // Передаёт обычный адрес дальше обработчику Qora-функций.
+} // Завершает поиск нативной функции.
+
 static int copy_value(QezValue source, QezValue* copy) { // Создаёт независимую копию значения для загрузки переменной.
     *copy = source; // Копирует тег и простые значения без дополнительной обработки.
     if (source.type == QEZ_VALUE_STRING) { // Для строки требуется отдельное владение буфером.
@@ -261,12 +312,21 @@ int qezvm_run(QezVM* vm, int verbose) { // Исполняет байткод с 
                 uint32_t argument_count; // Получает число аргументов, закодированное после адреса.
                 if (read_u32(vm, &target) != 0 || // Проверяет, что в байткоде присутствует адрес.
                     read_u32(vm, &argument_count) != 0 || // Проверяет, что присутствует число параметров.
-                    target >= vm->code_size || // Не допускает переход за пределы программы.
-                    argument_count > vm->sp || // Проверяет наличие всех аргументов на стеке.
-                    vm->frame_count >= QEZVM_MAX_CALL_DEPTH) { // Защищает массив от переполнения при рекурсии.
+                    argument_count > vm->sp) { // Проверяет наличие всех аргументов на стеке.
                     if (verbose) printf("Error: Invalid CALL instruction or call depth exceeded\n"); // Объясняет ошибку вызова.
                     return -1; // Останавливает выполнение некорректного байткода.
                 } // Завершает проверку инструкции CALL.
+                const QezNativeFunction* native = find_native_function(target); // Проверяет зарезервированный ID до создания кадра.
+                if (native) { // Выполняет C-функцию синхронно в текущем кадре VM.
+                    size_t argument_base = vm->sp - argument_count; // Определяет начало её аргументов на стеке.
+                    if (native->callback(vm, argument_base, argument_count, verbose) != 0) return -1; // Передаёт проверку ABI реализации native.
+                    break; // Продолжает вызывающий байткод после OP_CALL.
+                } // Завершает обработку нативного вызова.
+                if (target >= vm->code_size || // Проверяет адрес только для обычной Qora-функции.
+                    vm->frame_count >= QEZVM_MAX_CALL_DEPTH) { // Защищает стек вызовов от переполнения.
+                    if (verbose) printf("Error: Invalid CALL instruction or call depth exceeded\n"); // Объясняет недопустимый адрес или глубину.
+                    return -1; // Останавливает некорректный обычный вызов.
+                } // Завершает проверку обычного вызова.
                 vm->frames[vm->frame_count++] = (QezCallFrame){ // Создаёт кадр новой активации функции.
                     .return_ip = vm->ip, // Запоминает инструкцию после операндов CALL.
                     .stack_base = vm->sp - argument_count, // Отмечает начало аргументов этой функции.
